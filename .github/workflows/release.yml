@@ -49,10 +49,10 @@ env:
   SHOULD_PUBLISH: ${{ github.event_name == 'repository_dispatch' && 'true' || github.event.inputs.publish }}
 
 jobs:
-  build-macos:
-    name: Build & Smoke (macOS arm64)
-    runs-on: macos-latest
-    timeout-minutes: 45
+  build-bundles:
+    name: Build Shared JS/UI Bundles (Ubuntu)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout private LyonBernard/fullsail (read-only deploy key)
         uses: actions/checkout@v4
@@ -60,6 +60,53 @@ jobs:
           repository: LyonBernard/fullsail
           ssh-key: ${{ secrets.FULLSAIL_DEPLOY_KEY }}
           ref: ${{ env.REF }}
+          path: src
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.x'
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: fullsail-rel-npm-linux-${{ hashFiles('src/package-lock.json', 'src/.npmrc') }}
+
+      - name: Compile platform-independent renderer, main, and pure-JS skills
+        working-directory: src
+        run: |
+          npm ci --no-audit --fund=false
+          npm run build
+          npm run compile:electron
+          npm run build:skills
+          tar -cf "$RUNNER_TEMP/fullsail-bundles.tar" \
+            dist dist-electron .keyfrom-build \
+            resources/word-licenses resources/sheet-licenses \
+            SKILLs/imap-smtp-email/node_modules
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fullsail-web-bundles
+          path: ${{ runner.temp }}/fullsail-bundles.tar
+          retention-days: 1
+
+  build-macos:
+    name: Build & Smoke (macOS arm64)
+    needs: [build-bundles]
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout private LyonBernard/fullsail (read-only deploy key)
+        uses: actions/checkout@v4
+        with:
+          repository: LyonBernard/fullsail
+          ssh-key: ${{ secrets.FULLSAIL_DEPLOY_KEY }}
+          ref: ${{ env.REF }}
+          path: src
+
+      - name: Download prebuilt JS/UI bundles
+        uses: actions/download-artifact@v4
+        with:
+          name: fullsail-web-bundles
           path: src
 
       - uses: actions/setup-node@v4
@@ -79,14 +126,13 @@ jobs:
       - name: Install zstd
         run: command -v zstd >/dev/null || brew install zstd
 
-      - name: Install dependencies & build bundles
+      - name: Install macOS runtime deps & extract prebuilt bundles
         working-directory: src
         run: |
+          tar -xf fullsail-bundles.tar
+          rm -f fullsail-bundles.tar
           npm ci --no-audit --fund=false
           node node_modules/electron/install.js
-          npm run build
-          npm run compile:electron
-          npm run build:skills
 
       - name: Build bundled DSH runtime & verify privacy guard
         working-directory: src
@@ -136,8 +182,9 @@ jobs:
 
   build-windows:
     name: Build & Smoke (Windows x64)
+    needs: [build-bundles]
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
     steps:
       - name: Checkout private LyonBernard/fullsail (read-only deploy key)
         uses: actions/checkout@v4
@@ -145,6 +192,12 @@ jobs:
           repository: LyonBernard/fullsail
           ssh-key: ${{ secrets.FULLSAIL_DEPLOY_KEY }}
           ref: ${{ env.REF }}
+          path: src
+
+      - name: Download prebuilt JS/UI bundles
+        uses: actions/download-artifact@v4
+        with:
+          name: fullsail-web-bundles
           path: src
 
       - uses: actions/setup-node@v4
@@ -161,15 +214,14 @@ jobs:
           path: src/vendor/dsh-runtime
           key: fullsail-rel-dsh-win-x64-${{ hashFiles('src/package.json', 'src/scripts/build-dsh-runtime.cjs', 'src/scripts/dsh-patches/**') }}
 
-      - name: Install dependencies & build bundles
+      - name: Install Windows runtime deps & extract prebuilt bundles
         working-directory: src
         shell: bash
         run: |
+          "/c/Windows/System32/tar.exe" -xf fullsail-bundles.tar
+          rm -f fullsail-bundles.tar
           npm ci --no-audit --fund=false
           node node_modules/electron/install.js
-          npm run build
-          npm run compile:electron
-          npm run build:skills
 
       - name: Build Windows DSH runtime
         working-directory: src
@@ -241,6 +293,7 @@ jobs:
       - name: Download platform artifacts
         uses: actions/download-artifact@v4
         with:
+          pattern: dist-*
           path: dist
           merge-multiple: true
 
