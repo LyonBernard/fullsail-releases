@@ -83,6 +83,7 @@ jobs:
         working-directory: src
         run: |
           npm ci --no-audit --fund=false
+          node node_modules/electron/install.js
           npm run build
           npm run compile:electron
           npm run build:skills
@@ -165,6 +166,7 @@ jobs:
         shell: bash
         run: |
           npm ci --no-audit --fund=false
+          node node_modules/electron/install.js
           npm run build
           npm run compile:electron
           npm run build:skills
