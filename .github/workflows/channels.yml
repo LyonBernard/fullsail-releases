@@ -1,0 +1,76 @@
+name: Promote Update Channel
+
+# Promotes a published version on LyonBernard/fullsail-releases to daily or stable
+# by updating the static JSON manifest on the `channels` branch.
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: 'Channel to promote'
+        required: true
+        type: choice
+        options:
+          - daily
+          - stable
+      version:
+        description: 'Published version without leading v (e.g., 0.1.0)'
+        required: true
+        type: string
+      urgent:
+        description: 'Mark as urgent update'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: fullsail-channels
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify release & Ed25519 signature exist before promoting
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ github.event.inputs.version }}
+        run: |
+          set -euo pipefail
+          TAG="v${VERSION}"
+          ASSETS="$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets -q '.assets[].name')"
+          printf '%s\n' "$ASSETS" | grep -qx 'SHA256SUMS'
+          printf '%s\n' "$ASSETS" | grep -qx 'SHA256SUMS.sig'
+          echo "Verified signed release $TAG exists."
+
+      - name: Update channels branch JSON
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHANNEL: ${{ github.event.inputs.channel }}
+          VERSION: ${{ github.event.inputs.version }}
+          URGENT: ${{ github.event.inputs.urgent }}
+        run: |
+          set -euo pipefail
+          NOW="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          WORK="$RUNNER_TEMP/channels"
+          git init -q "$WORK"
+          cd "$WORK"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          if git fetch -q --depth 1 origin channels; then
+            git checkout -q -B channels FETCH_HEAD
+          else
+            git symbolic-ref HEAD refs/heads/channels
+          fi
+
+          jq -cn --arg ch "$CHANNEL" --arg v "$VERSION" --argjson u "$URGENT" --arg at "$NOW" \
+            '{channel: $ch, version: $v, urgent: $u, publishedAt: $at}' > "${CHANNEL}.json"
+
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -q -m "channels: promote ${CHANNEL} -> v${VERSION} (urgent=${URGENT})"
+            git push -q origin HEAD:refs/heads/channels
+          fi

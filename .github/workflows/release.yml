@@ -1,0 +1,420 @@
+name: Fullsail Release
+
+# Zero-trust signed build, boot-or-die smoke test, zstd delta patching,
+# Ed25519 checksum signing, SLSA provenance, bilingual notes, and channel update.
+on:
+  repository_dispatch:
+    types: [release]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Git ref of LyonBernard/fullsail to build (tag or branch)'
+        required: true
+        type: string
+      version:
+        description: 'Release version without leading v (e.g., 0.1.0-rc1)'
+        required: true
+        type: string
+      channel:
+        description: 'Target update channel'
+        required: false
+        default: 'nightly'
+        type: choice
+        options:
+          - nightly
+          - daily
+          - stable
+      build_installers:
+        description: 'Also package full DMG/NSIS installers (false = fast hot-payload + smoke release)'
+        required: false
+        default: false
+        type: boolean
+      publish:
+        description: 'Publish GitHub Release & update channels branch'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  REF: ${{ github.event.client_payload.ref || github.event.inputs.ref }}
+  VERSION: ${{ github.event.client_payload.version || github.event.inputs.version }}
+  CHANNEL: ${{ github.event.client_payload.channel || github.event.inputs.channel || 'nightly' }}
+  BUILD_INSTALLERS: ${{ github.event_name == 'repository_dispatch' && 'true' || github.event.inputs.build_installers }}
+  SHOULD_PUBLISH: ${{ github.event_name == 'repository_dispatch' && 'true' || github.event.inputs.publish }}
+
+jobs:
+  build-macos:
+    name: Build & Smoke (macOS arm64)
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout private LyonBernard/fullsail (read-only deploy key)
+        uses: actions/checkout@v4
+        with:
+          repository: LyonBernard/fullsail
+          ssh-key: ${{ secrets.FULLSAIL_DEPLOY_KEY }}
+          ref: ${{ env.REF }}
+          path: src
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.x'
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: fullsail-rel-npm-mac-${{ hashFiles('src/package-lock.json', 'src/.npmrc') }}
+
+      - uses: actions/cache@v4
+        with:
+          path: src/vendor/dsh-runtime
+          key: fullsail-rel-dsh-mac-arm64-${{ hashFiles('src/package.json', 'src/scripts/build-dsh-runtime.cjs', 'src/scripts/dsh-patches/**') }}
+
+      - name: Install zstd
+        run: command -v zstd >/dev/null || brew install zstd
+
+      - name: Install dependencies & build bundles
+        working-directory: src
+        run: |
+          npm ci --no-audit --fund=false
+          npm run build
+          npm run compile:electron
+          npm run build:skills
+
+      - name: Build bundled DSH runtime & verify privacy guard
+        working-directory: src
+        run: |
+          npm run dsh:runtime:mac-arm64
+          npm run dsh:upgrade-check
+
+      - name: Compute runtime ABI fingerprint
+        working-directory: src
+        run: node scripts/fullsail/runtime-abi.cjs --platform darwin --arch arm64 --out runtime-abi.json
+
+      - name: Real-OS Electron Boot-or-Die Smoke Test
+        working-directory: src
+        run: |
+          set -euo pipefail
+          OUT="$(npx electron . --fullsail-smoke-test 2>&1)"
+          echo "$OUT"
+          printf '%s' "$OUT" | grep -qF "FULLSAIL_SMOKE_OK"
+
+      - name: Pack deterministic hot payload (.tar & .tar.zst)
+        working-directory: src
+        run: |
+          mkdir -p ../dist
+          cp runtime-abi.json "../dist/runtime-abi-darwin-arm64.json"
+          node scripts/fullsail/delta.cjs pack-payload \
+            --root . \
+            --out-tar "../dist/fullsail-payload-darwin-arm64-${VERSION}.tar" \
+            --out-zst "../dist/fullsail-payload-darwin-arm64-${VERSION}.tar.zst"
+
+      - name: Package macOS DMG installer (optional on full builds)
+        if: env.BUILD_INSTALLERS == 'true'
+        working-directory: src
+        env:
+          CSC_LINK: ${{ secrets.MAC_CERTIFICATE_P12 }}
+          CSC_KEY_PASSWORD: ${{ secrets.MAC_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          npm run dist:mac:arm64
+          cp release/*.dmg ../dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-darwin-arm64
+          path: dist/
+
+  build-windows:
+    name: Build & Smoke (Windows x64)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout private LyonBernard/fullsail (read-only deploy key)
+        uses: actions/checkout@v4
+        with:
+          repository: LyonBernard/fullsail
+          ssh-key: ${{ secrets.FULLSAIL_DEPLOY_KEY }}
+          ref: ${{ env.REF }}
+          path: src
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.x'
+
+      - uses: actions/cache@v4
+        with:
+          path: ~\AppData\Local\npm-cache
+          key: fullsail-rel-npm-win-${{ hashFiles('src/package-lock.json', 'src/.npmrc') }}
+
+      - uses: actions/cache@v4
+        with:
+          path: src/vendor/dsh-runtime
+          key: fullsail-rel-dsh-win-x64-${{ hashFiles('src/package.json', 'src/scripts/build-dsh-runtime.cjs', 'src/scripts/dsh-patches/**') }}
+
+      - name: Install dependencies & build bundles
+        working-directory: src
+        shell: bash
+        run: |
+          npm ci --no-audit --fund=false
+          npm run build
+          npm run compile:electron
+          npm run build:skills
+
+      - name: Build Windows DSH runtime
+        working-directory: src
+        shell: bash
+        run: npm run dsh:runtime:win-x64
+
+      - name: Compute runtime ABI fingerprint
+        working-directory: src
+        shell: bash
+        run: node scripts/fullsail/runtime-abi.cjs --platform win32 --arch x64 --out runtime-abi.json
+
+      - name: Real-OS Electron Boot-or-Die Smoke Test (Windows)
+        working-directory: src
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT="$(npx electron . --fullsail-smoke-test 2>&1)"
+          echo "$OUT"
+          printf '%s' "$OUT" | grep -qF "FULLSAIL_SMOKE_OK"
+
+      - name: Pack deterministic hot payload (.tar & .tar.zst)
+        working-directory: src
+        shell: bash
+        run: |
+          mkdir -p ../dist
+          cp runtime-abi.json "../dist/runtime-abi-win32-x64.json"
+          node scripts/fullsail/delta.cjs pack-payload \
+            --root . \
+            --out-tar "../dist/fullsail-payload-win32-x64-${VERSION}.tar" \
+            --out-zst "../dist/fullsail-payload-win32-x64-${VERSION}.tar.zst"
+
+      - name: Package Windows NSIS installer (optional on full builds)
+        if: env.BUILD_INSTALLERS == 'true'
+        working-directory: src
+        shell: bash
+        run: |
+          npm run dist:win
+          cp release/*.exe ../dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-win32-x64
+          path: dist/
+
+  publish:
+    name: Delta, Ed25519 Sign, SLSA & Publish
+    needs: [build-macos, build-windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout fullsail-releases scripts
+        uses: actions/checkout@v4
+        with:
+          path: rel
+
+      - name: Checkout private source (for delta tool & git changelog)
+        uses: actions/checkout@v4
+        with:
+          repository: LyonBernard/fullsail
+          ssh-key: ${{ secrets.FULLSAIL_DEPLOY_KEY }}
+          ref: main
+          fetch-depth: 0
+          fetch-tags: true
+          path: src
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.x'
+
+      - name: Download platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Install zstd
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq zstd
+
+      - name: Generate zstd delta patches against previous same-ABI release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          PREV_TAG="$(gh release list -R "$GITHUB_REPOSITORY" --exclude-drafts -L 30 --json tagName -q '.[].tagName' | grep -v "^v${VERSION}$" | head -n 1 || true)"
+          if [ -z "$PREV_TAG" ]; then
+            echo "No previous release found; skipping delta generation for initial release."
+            echo "[]" > dist/delta-manifest.json
+            exit 0
+          fi
+          PREV_VER="${PREV_TAG#v}"
+          echo "Checking delta eligibility against $PREV_TAG ..."
+          mkdir -p "$RUNNER_TEMP/prev"
+          echo "[]" > dist/delta-manifest.json
+
+          for pair in "darwin-arm64" "win32-x64"; do
+            TARGET_TAR="dist/fullsail-payload-${pair}-${VERSION}.tar"
+            TARGET_ABI_JSON="dist/runtime-abi-${pair}.json"
+            [ -f "$TARGET_TAR" ] && [ -f "$TARGET_ABI_JSON" ] || continue
+
+            if ! gh release download "$PREV_TAG" -R "$GITHUB_REPOSITORY" \
+              -D "$RUNNER_TEMP/prev" \
+              -p "runtime-abi-${pair}.json" \
+              -p "fullsail-payload-${pair}-${PREV_VER}.tar.zst" 2>/dev/null; then
+              echo "Skipping delta for ${pair}: previous release lacks payload archive."
+              continue
+            fi
+
+            PREV_ABI="$(jq -r '.abiFingerprint' "$RUNNER_TEMP/prev/runtime-abi-${pair}.json")"
+            CURR_ABI="$(jq -r '.abiFingerprint' "$TARGET_ABI_JSON")"
+            if [ "$PREV_ABI" != "$CURR_ABI" ]; then
+              echo "ABI changed for ${pair} (${PREV_ABI} -> ${CURR_ABI}); clients will use full update."
+              continue
+            fi
+
+            zstd -d -f -q "$RUNNER_TEMP/prev/fullsail-payload-${pair}-${PREV_VER}.tar.zst" \
+              -o "$RUNNER_TEMP/prev/base-${pair}.tar"
+
+            PATCH_NAME="fullsail-delta-${PREV_VER}-to-${VERSION}-${pair}.zst"
+            DELTA_JSON="$(node src/scripts/fullsail/delta.cjs make-delta \
+              --base "$RUNNER_TEMP/prev/base-${pair}.tar" \
+              --target "$TARGET_TAR" \
+              --out "dist/${PATCH_NAME}" \
+              --level 19)"
+            echo "Delta verified for ${pair}: $DELTA_JSON"
+
+            FULL_ZST="fullsail-payload-${pair}-${VERSION}.tar.zst"
+            FULL_SIZE="$(stat -c%s "dist/${FULL_ZST}")"
+            PLAT="${pair%-*}"
+            ARCH="${pair#*-}"
+            jq --arg from "$PREV_VER" --arg to "$VERSION" --arg plat "$PLAT" --arg arch "$ARCH" \
+               --arg abi "$CURR_ABI" --arg patch "$PATCH_NAME" --arg full "$FULL_ZST" \
+               --argjson fullSize "$FULL_SIZE" --argjson d "$DELTA_JSON" \
+               '. + [{
+                 fromVersion: $from, toVersion: $to, platform: $plat, arch: $arch,
+                 abiFingerprint: $abi, baseSha256: $d.baseSha256, targetSha256: $d.targetSha256,
+                 patchAsset: $patch, patchSha256: $d.patchSha256, patchSize: $d.patchSize,
+                 fullAsset: $full, fullSize: $fullSize
+               }]' dist/delta-manifest.json > dist/delta-manifest.tmp.json
+            mv dist/delta-manifest.tmp.json dist/delta-manifest.json
+          done
+
+      - name: Prune raw uncompressed .tar files before checksums (keep .tar.zst + .zst deltas)
+        run: rm -f dist/fullsail-payload-*.tar
+
+      - name: Generate SHA256SUMS and offline Ed25519 signature (SHA256SUMS.sig)
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+          EXPECTED_PUBLIC: oVvbBf+JYEyOMguW+NOD3wOEvAmB9e30d3yz9mGeIyE=
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum * > SHA256SUMS)
+          [ -n "$UPDATE_SIGNING_KEY" ] || { echo "::error::UPDATE_SIGNING_KEY missing"; exit 1; }
+
+          umask 077
+          KEY_FILE="$RUNNER_TEMP/update-key.pem"
+          printf '%s\n' "$UPDATE_SIGNING_KEY" > "$KEY_FILE"
+          trap 'rm -f "$KEY_FILE"' EXIT
+
+          PUB="$(openssl pkey -in "$KEY_FILE" -pubout -outform DER | tail -c 32 | base64 | tr -d '\n')"
+          if [ "$PUB" != "$EXPECTED_PUBLIC" ]; then
+            echo "::error::UPDATE_SIGNING_KEY public key mismatch (got $PUB)"
+            exit 1
+          fi
+
+          MSG="$RUNNER_TEMP/signed-msg"
+          { printf 'fullsail release %s\n' "$VERSION"; cat dist/SHA256SUMS; } > "$MSG"
+          openssl pkeyutl -sign -inkey "$KEY_FILE" -rawin -in "$MSG" -out "$RUNNER_TEMP/sig.bin"
+          openssl pkey -in "$KEY_FILE" -pubout -out "$RUNNER_TEMP/pub.pem"
+          openssl pkeyutl -verify -pubin -inkey "$RUNNER_TEMP/pub.pem" -rawin -in "$MSG" -sigfile "$RUNNER_TEMP/sig.bin"
+          base64 < "$RUNNER_TEMP/sig.bin" | tr -d '\n' > dist/SHA256SUMS.sig
+          echo >> dist/SHA256SUMS.sig
+          echo "Ed25519 signature verified against embedded client public key."
+
+      - name: Attest SLSA Build Provenance
+        if: env.SHOULD_PUBLISH == 'true'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/*
+
+      - name: Generate non-blocking bilingual release notes
+        id: notes
+        env:
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+        run: |
+          (cd src && bash ../rel/scripts/notes.sh "v${VERSION}" "${REF}" "$RUNNER_TEMP/notes")
+          URGENT="$(cat "$RUNNER_TEMP/notes/urgent" 2>/dev/null || echo false)"
+          echo "urgent=$URGENT" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        if: env.SHOULD_PUBLISH == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="v${VERSION}"
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber -R "$GITHUB_REPOSITORY"
+            gh release edit "$TAG" --notes-file "$RUNNER_TEMP/notes/changelog.md" -R "$GITHUB_REPOSITORY"
+          else
+            PRERELEASE_FLAG=""
+            if [[ "$VERSION" == *-* ]]; then PRERELEASE_FLAG="--prerelease"; fi
+            gh release create "$TAG" dist/* \
+              -R "$GITHUB_REPOSITORY" \
+              --title "Fullsail ${TAG}" \
+              --notes-file "$RUNNER_TEMP/notes/changelog.md" \
+              $PRERELEASE_FLAG
+          fi
+
+      - name: Update static update channels branch (nightly / daily / stable)
+        if: env.SHOULD_PUBLISH == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          URGENT: ${{ steps.notes.outputs.urgent }}
+        run: |
+          set -euo pipefail
+          NOW="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          ABI_MAC="$(jq -r '.abiFingerprint // ""' dist/runtime-abi-darwin-arm64.json 2>/dev/null || true)"
+          WORK="$RUNNER_TEMP/channels-repo"
+          git init -q "$WORK"
+          cd "$WORK"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          if git fetch -q --depth 1 origin channels; then
+            git checkout -q -B channels FETCH_HEAD
+          else
+            git symbolic-ref HEAD refs/heads/channels
+          fi
+
+          write_ch() {
+            local ch="$1"
+            local is_urgent="$2"
+            jq -cn --arg ch "$ch" --arg v "$VERSION" --argjson u "$is_urgent" \
+              --arg at "$NOW" --arg abi "$ABI_MAC" \
+              '{channel: $ch, version: $v, urgent: $u, publishedAt: $at, abiFingerprint: $abi}' > "${ch}.json"
+          }
+
+          write_ch "nightly" "$URGENT"
+          if [ "$CHANNEL" = "daily" ] || [ "$CHANNEL" = "stable" ] || [ "$URGENT" = "true" ]; then
+            write_ch "daily" "$URGENT"
+          fi
+          if [ "$CHANNEL" = "stable" ] || [ "$URGENT" = "true" ]; then
+            write_ch "stable" "$URGENT"
+          fi
+
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -q -m "channels: publish v${VERSION} (channel=${CHANNEL}, urgent=${URGENT})"
+            git push -q origin HEAD:refs/heads/channels
+          fi
