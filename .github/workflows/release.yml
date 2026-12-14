@@ -190,7 +190,7 @@ jobs:
           echo "$OUT"
           printf '%s' "$OUT" | grep -qF "FULLSAIL_SMOKE_OK"
 
-      - name: Pack deterministic hot payload (.tar & .tar.zst)
+      - name: Pack deterministic hot payload (.tar)
         working-directory: src
         shell: bash
         run: |
@@ -198,8 +198,7 @@ jobs:
           cp runtime-abi.json "../dist/runtime-abi-win32-x64.json"
           node scripts/fullsail/delta.cjs pack-payload \
             --root . \
-            --out-tar "../dist/fullsail-payload-win32-x64-${VERSION}.tar" \
-            --out-zst "../dist/fullsail-payload-win32-x64-${VERSION}.tar.zst"
+            --out-tar "../dist/fullsail-payload-win32-x64-${VERSION}.tar"
 
       - name: Package Windows NSIS installer (optional on full builds)
         if: env.BUILD_INSTALLERS == 'true'
@@ -245,8 +244,15 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Install zstd
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq zstd
+      - name: Install zstd & compress any uncompressed platform .tar payloads
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq zstd
+          for tarfile in dist/fullsail-payload-*.tar; do
+            [ -f "$tarfile" ] || continue
+            if [ ! -f "${tarfile}.zst" ]; then
+              zstd -15 -f -q "$tarfile" -o "${tarfile}.zst"
+            fi
+          done
 
       - name: Generate zstd delta patches against previous same-ABI release
         env:
