@@ -166,14 +166,17 @@ jobs:
         if: env.BUILD_INSTALLERS == 'true'
         working-directory: src
         env:
+          CSC_IDENTITY_AUTO_DISCOVERY: ${{ secrets.MAC_CERTIFICATE_P12 != '' }}
           CSC_LINK: ${{ secrets.MAC_CERTIFICATE_P12 }}
           CSC_KEY_PASSWORD: ${{ secrets.MAC_CERTIFICATE_PASSWORD }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
-          npm run dist:mac:arm64
-          cp release/*.dmg ../dist/
+          set -euo pipefail
+          npx electron-builder --mac --arm64 --publish never --config scripts/electron-builder-config.cjs
+          DMG_FILE="$(ls release/*.dmg | head -n 1)"
+          cp "$DMG_FILE" "../dist/Fullsail-${VERSION}-darwin-arm64.dmg"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -257,8 +260,13 @@ jobs:
         working-directory: src
         shell: bash
         run: |
-          npm run dist:win
-          cp release/*.exe ../dist/
+          set -euo pipefail
+          npm run verify:installer-patches
+          npm run build:selection-hook
+          npm run setup:python-runtime
+          npx electron-builder --win --x64 --publish never --config scripts/electron-builder-config.cjs
+          EXE_FILE="$(ls release/*.exe | head -n 1)"
+          cp "$EXE_FILE" "../dist/Fullsail-${VERSION}-win32-x64-Setup.exe"
 
       - uses: actions/upload-artifact@v4
         with:
